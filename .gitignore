@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Data, models and outputs are never committed
+nnUNet_raw/
+nnUNet_preprocessed/
+nnUNet_results/
+outputs/
+*.pth
+*.npz
+*.npy
+*.b2nd
+*.pkl
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.nii
+*.nii.gz
+*.csv
+*.log

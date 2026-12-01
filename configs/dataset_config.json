@@ -1,0 +1,25 @@
+{
+    "dataset_name": "Dataset001_Airway",
+    "image_size": 256,
+    "mask_radius": 3,
+    "labels": {
+        "background": 0,
+        "PNS": 1,
+        "Ar": 2,
+        "H": 3
+    },
+    "annotation_categories": {
+        "PNS": "PNS",
+        "Ar": "A",
+        "Ba": "B",
+        "H": "H"
+    },
+    "cross_validation": {
+        "folds": 5,
+        "random_state": 42
+    },
+    "agreement": {
+        "bootstrap_rounds": 10000,
+        "bootstrap_seed": 42
+    }
+}

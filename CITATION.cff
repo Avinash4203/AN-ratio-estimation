@@ -1,0 +1,6 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the accompanying manuscript."
+title: "Anatomically Constrained Estimation of AN Ratio from Lateral Cephalograms"
+type: software
+authors:
+  - name: "Anonymized Authors"
