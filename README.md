@@ -181,7 +181,7 @@ The manuscript is under review; publication details are not yet available.
 }
 ```
 
-## Acknowledgements
+## Acknowledgements 
 
 Built on [nnU-Net v2](https://github.com/MIC-DKFZ/nnUNet). The augmentation
 pipeline in `trainers/airway_augmentation.py` is adapted from it (Apache-2.0).
