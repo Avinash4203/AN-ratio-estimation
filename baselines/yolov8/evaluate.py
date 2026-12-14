@@ -6,10 +6,14 @@ import json
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 from ultralytics import YOLO
 
 LANDMARKS = ["Ar", "H", "PNS"]
 METRICS = ("MRE_Ar", "MRE_H", "MRE_PNS", "AN_MSE", "AN_MAPE")
+CHECKPOINT = "best_mre.pt"
+# (flip x, flip y): mirroring, as nnU-Net does
+FLIPS = ((False, False), (True, False), (False, True), (True, True))
 CASE_FIELDS = (
     "case_id",
     "fold",
@@ -65,6 +69,46 @@ def predict(checkpoint, image_paths, device):
             "coordinates": keypoints[best].astype(np.float32),
             "confidence": float(confidences[best]),
         }
+    return predictions
+
+
+def predict_mirrored(checkpoint, image_paths, device):
+    """Mean keypoints of the most confident instance over the four mirrorings."""
+    model = YOLO(str(checkpoint))
+    predictions = {}
+    for path in image_paths:
+        image = np.asarray(Image.open(path).convert("L"))
+        points, confidences = [], []
+        for flip_x, flip_y in FLIPS:
+            flipped = image[:: -1 if flip_y else 1, :: -1 if flip_x else 1]
+            result = model.predict(
+                source=np.ascontiguousarray(np.repeat(flipped[:, :, None], 3, 2)),
+                imgsz=256,
+                conf=0.001,
+                iou=0.7,
+                max_det=10,
+                device=device,
+                verbose=False,
+            )[0]
+            if result.boxes is None or len(result.boxes) == 0:
+                continue
+            confidence = result.boxes.conf.cpu().numpy()
+            best = int(np.argmax(confidence))
+            keypoints = result.keypoints.xy.cpu().numpy()[best].astype(np.float64)
+            if flip_x:
+                keypoints[:, 0] = image.shape[1] - 1 - keypoints[:, 0]
+            if flip_y:
+                keypoints[:, 1] = image.shape[0] - 1 - keypoints[:, 1]
+            points.append(keypoints)
+            confidences.append(float(confidence[best]))
+        predictions[Path(path).stem] = (
+            {
+                "coordinates": np.mean(points, 0).astype(np.float32),
+                "confidence": float(np.mean(confidences)),
+            }
+            if points
+            else None
+        )
     return predictions
 
 
@@ -158,12 +202,14 @@ def main():
         dataset = args.dataset_dir / f"fold_{fold}"
         with open(dataset / "manifest.json") as f:
             val_ids = json.load(f)["val_ids"]
-        checkpoint = args.model_dir / f"fold{fold}_yolov8n_pose" / "weights/best.pt"
+        checkpoint = (
+            args.model_dir / f"fold{fold}_yolov8n_pose" / "weights" / CHECKPOINT
+        )
         if not checkpoint.exists():
             raise FileNotFoundError(checkpoint)
 
         images = [str(dataset / "images/val" / f"{case}.png") for case in val_ids]
-        predictions = predict(checkpoint, images, args.device)
+        predictions = predict_mirrored(checkpoint, images, args.device)
         rows = []
         for case_id in val_ids:
             gt = load_ground_truth(args.data_dir / "cases", case_id)

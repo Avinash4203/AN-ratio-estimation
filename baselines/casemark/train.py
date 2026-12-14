@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from dataset import LANDMARK_NAMES, CASEMarkDataset
+from dataset import LANDMARK_NAMES, CASEMarkDataset, worker_init
 from model import CASEMark
 
 
@@ -22,20 +22,6 @@ def set_seed(seed):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
-
-def decode_spatial_softmax(heatmaps):
-    """Map B,C,H,W raw heatmaps to B,C,2 (x, y) spatial-softmax coordinates."""
-    B, C, H, W = heatmaps.shape
-    probabilities = torch.softmax(heatmaps.float().reshape(B, C, -1), dim=-1)
-    ys, xs = torch.meshgrid(
-        torch.arange(H, device=heatmaps.device, dtype=torch.float32),
-        torch.arange(W, device=heatmaps.device, dtype=torch.float32),
-        indexing="ij",
-    )
-    x = (probabilities * xs.reshape(1, 1, -1)).sum(dim=-1)
-    y = (probabilities * ys.reshape(1, 1, -1)).sum(dim=-1)
-    return torch.stack([x, y], dim=-1)
 
 
 def decode_argmax(heatmaps):
@@ -66,7 +52,6 @@ def run_epoch(model, loader, optimizer, scaler, device, training):
     total_main_loss = 0.0
     total_aux_loss = 0.0
     total_samples = 0
-    soft_errors = np.zeros(3, dtype=np.float64)
     argmax_errors = np.zeros(3, dtype=np.float64)
 
     context = torch.enable_grad() if training else torch.no_grad()
@@ -99,9 +84,6 @@ def run_epoch(model, loader, optimizer, scaler, device, training):
                 scaler.update()
 
             with torch.no_grad():
-                soft_errors += summed_errors(
-                    decode_spatial_softmax(outputs["main"]), coordinates
-                )
                 argmax_errors += summed_errors(
                     decode_argmax(outputs["main"]), coordinates
                 )
@@ -115,7 +97,6 @@ def run_epoch(model, loader, optimizer, scaler, device, training):
     if total_samples == 0:
         raise RuntimeError("Empty data loader.")
 
-    soft_errors /= total_samples
     argmax_errors /= total_samples
 
     metrics = {
@@ -123,13 +104,9 @@ def run_epoch(model, loader, optimizer, scaler, device, training):
         "main_loss": total_main_loss / total_samples,
         "aux_loss": total_aux_loss / total_samples,
     }
-    for prefix, errors in (
-        ("spatial_softmax", soft_errors),
-        ("argmax", argmax_errors),
-    ):
-        for index, name in enumerate(LANDMARK_NAMES):
-            metrics[f"{prefix}_{name}"] = float(errors[index])
-        metrics[f"{prefix}_combined"] = float(errors.mean())
+    for index, name in enumerate(LANDMARK_NAMES):
+        metrics[f"argmax_{name}"] = float(argmax_errors[index])
+    metrics["argmax_combined"] = float(argmax_errors.mean())
     return metrics
 
 
@@ -143,18 +120,23 @@ def train_fold(fold_id, args, device):
 
     loaders = {
         split: DataLoader(
-            CASEMarkDataset(args.data_dir / "cases", folds[fold_id][split]),
+            CASEMarkDataset(
+                args.data_dir / "cases",
+                folds[fold_id][split],
+                augment=(split == "train"),
+            ),
             batch_size=args.batch_size,
             shuffle=(split == "train"),
             num_workers=args.workers,
             pin_memory=(device.type == "cuda"),
             persistent_workers=(args.workers > 0),
+            worker_init_fn=worker_init,
         )
         for split in ("train", "val")
     }
 
     model = CASEMark(in_channels=1, num_landmarks=3).to(device)
-    optimizer = torch.optim.Adam(
+    optimizer = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}[args.optimizer](
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay
     )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -170,14 +152,25 @@ def train_fold(fold_id, args, device):
         if key not in ("data_dir", "output_dir")
     }
 
-    best_spatial_softmax = float("inf")
     best_argmax = float("inf")
-    best_spatial_softmax_epoch = 0
     best_argmax_epoch = 0
     epochs_without_improvement = 0
     history = []
+    first_epoch = 1
+    last = fold_dir / "last.pth"
+    if last.exists():
+        state = torch.load(last, map_location=device, weights_only=False)
+        model.load_state_dict(state["model_state_dict"])
+        optimizer.load_state_dict(state["optimizer_state_dict"])
+        scheduler.load_state_dict(state["scheduler"])
+        scaler.load_state_dict(state["scaler"])
+        best_argmax, best_argmax_epoch, epochs_without_improvement = state["best"]
+        history = state["history"]
+        first_epoch = state["epoch"] + 1
+        torch.manual_seed(args.seed + first_epoch)
+        print(f"Resuming fold {fold_id} at epoch {first_epoch}", flush=True)
 
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(first_epoch, args.epochs + 1):
         start = time.time()
         train_metrics = run_epoch(
             model, loaders["train"], optimizer, scaler, device, training=True
@@ -191,9 +184,7 @@ def train_fold(fold_id, args, device):
         for prefix, metrics in (("train", train_metrics), ("val", val_metrics)):
             for key in ("loss", "main_loss", "aux_loss"):
                 row[f"{prefix}_{key}"] = metrics[key]
-        row.update(
-            {k: v for k, v in val_metrics.items() if k.startswith(("spatial", "arg"))}
-        )
+        row.update({k: v for k, v in val_metrics.items() if k.startswith("argmax")})
         row["learning_rate"] = optimizer.param_groups[0]["lr"]
         row["epoch_seconds"] = time.time() - start
         history.append(row)
@@ -206,9 +197,8 @@ def train_fold(fold_id, args, device):
             f"Fold {fold_id} | Epoch {epoch:03d}/{args.epochs} | "
             f"Train loss {train_metrics['loss']:.6f} | "
             f"Val loss {val_metrics['loss']:.6f} | "
-            f"Val MRE spatial-softmax "
-            f"{val_metrics['spatial_softmax_combined']:.3f} px, "
-            f"argmax {val_metrics['argmax_combined']:.3f} px"
+            f"Val MRE {val_metrics['argmax_combined']:.3f} px",
+            flush=True,
         )
 
         checkpoint = {
@@ -227,17 +217,7 @@ def train_fold(fold_id, args, device):
             },
             "training_config": training_config,
         }
-        torch.save(checkpoint, fold_dir / "last.pth")
-
-        spatial_softmax_improved = (
-            val_metrics["spatial_softmax_combined"] < best_spatial_softmax
-        )
         argmax_improved = val_metrics["argmax_combined"] < best_argmax
-
-        if spatial_softmax_improved:
-            best_spatial_softmax = val_metrics["spatial_softmax_combined"]
-            best_spatial_softmax_epoch = epoch
-            torch.save(checkpoint, fold_dir / "best_spatial_softmax.pth")
 
         if argmax_improved:
             best_argmax = val_metrics["argmax_combined"]
@@ -247,6 +227,11 @@ def train_fold(fold_id, args, device):
         else:
             epochs_without_improvement += 1
 
+        state = dict(checkpoint, scheduler=scheduler.state_dict(), scaler=scaler.state_dict(),
+                     best=(best_argmax, best_argmax_epoch, epochs_without_improvement), history=history)
+        torch.save(state, fold_dir / "last.tmp")
+        (fold_dir / "last.tmp").replace(fold_dir / "last.pth")
+
         if epochs_without_improvement >= args.patience:
             print(f"Early stopping at epoch {epoch}.")
             break
@@ -254,8 +239,6 @@ def train_fold(fold_id, args, device):
     summary = {
         "fold": fold_id,
         "landmark_order": LANDMARK_NAMES,
-        "best_spatial_softmax_epoch": best_spatial_softmax_epoch,
-        "best_spatial_softmax_combined_mre": best_spatial_softmax,
         "best_argmax_epoch": best_argmax_epoch,
         "best_argmax_combined_mre": best_argmax,
         "training_config": training_config,
@@ -275,13 +258,14 @@ def main():
     parser.add_argument("--output_dir", type=Path, required=True)
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--all-folds", action="store_true")
-    parser.add_argument("--epochs", type=int, default=200)
-    parser.add_argument("--patience", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--patience", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--optimizer", choices=("adam", "adamw"), default="adamw")
     args = parser.parse_args()
 
     set_seed(args.seed)

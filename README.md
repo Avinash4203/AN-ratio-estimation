@@ -114,13 +114,19 @@ python baselines/unet/evaluate.py \
 
 
 
+## Augmentation and decoding of the comparison models
+
+AdeNet, CASEMark and YOLOv8-Pose are trained with the same augmentation as the
+nnU-Net models (`baselines/strongaug.py`, which uses
+`trainers/airway_augmentation.py`), with 7000 samples per epoch for 100 epochs.
+Each is evaluated with mirroring at test time.
+
 ## AdeNet comparison
 
 An implementation of AdeNet (Rao et al., 2024) adapted to the three landmarks.
-It uses the same fold assignments, no data augmentation, AdamW (learning rate
-1e-4, weight decay 1e-4), batch size 2, reduce-on-plateau scheduling, early
-stopping (patience 20, at most 100 epochs) and soft-argmax coordinates. After
-the dataset preparation above:
+It uses the same fold assignments, AdamW (learning rate 1e-4, weight decay
+1e-4), batch size 2, reduce-on-plateau scheduling and soft-argmax coordinates.
+After the dataset preparation above:
 
 ```bash
 python baselines/adenet/prepare_data.py --output_dir outputs/adenet/data
@@ -130,37 +136,37 @@ python baselines/adenet/evaluate.py --data_dir outputs/adenet/data \
     --model_dir outputs/adenet/models --output_dir outputs/adenet/evaluation
 ```
 
-This code has not been verified against the reported Table 2 values.
-
 ## CASEMark comparison
 
 An implementation of CASEMark (Huang et al., 2025) adapted to the three
-landmarks. It uses the data written by the AdeNet preparation step, no data
-augmentation, mean squared error on Gaussian heatmaps (auxiliary output weighted
-by 3), Adam (learning rate 5e-5, weight decay 0.01), batch size 16,
-reduce-on-plateau scheduling and early stopping on argmax error (patience 20, at
-most 200 epochs).
+landmarks. It uses the data written by the AdeNet preparation step. The loss is
+mean squared error on Gaussian heatmaps (auxiliary output weighted by 3), with
+AdamW (learning rate 5e-5, weight decay 0.01), batch size 16 and
+reduce-on-plateau scheduling. Landmarks are decoded as the heatmap maximum, and
+the checkpoint with the lowest validation radial error is evaluated.
 
 ```bash
 python baselines/casemark/train.py --all-folds \
     --data_dir outputs/adenet/data --output_dir outputs/casemark/models
+python baselines/casemark/evaluate.py --data_dir outputs/adenet/data \
+    --model_dir outputs/casemark/models --output_dir outputs/casemark/evaluation
 ```
-
 
 ## YOLOv8-Pose comparison
 
 Ultralytics YOLOv8n-pose, initialised from COCO-pretrained weights, with a
 full-image bounding box and the three landmarks as keypoints. Training uses AdamW
-(learning rate 0.001, cosine schedule), batch size 16, at most 200 epochs with
-early stopping (patience 30), small rotations, translations and scaling, and the
-checkpoint selected by Ultralytics (`best.pt`). It uses the data written by the
-AdeNet preparation step. Ultralytics is distributed under its own licence.
+(learning rate 0.001, cosine schedule) and batch size 16. The checkpoint with the
+lowest validation radial error (`best_mre.pt`) is evaluated, because with a
+full-image box the Ultralytics mAP cannot rank checkpoints by landmark accuracy.
+It uses the data written by the AdeNet preparation step. Ultralytics is
+distributed under its own licence.
 
 ```bash
 pip install -r baselines/yolov8/requirements.txt
 python baselines/yolov8/prepare_data.py \
     --data_dir outputs/adenet/data --output_dir outputs/yolov8/datasets
-python baselines/yolov8/train.py \
+python baselines/yolov8/train.py --data_dir outputs/adenet/data \
     --dataset_dir outputs/yolov8/datasets --output_dir outputs/yolov8/runs
 python baselines/yolov8/evaluate.py --data_dir outputs/adenet/data \
     --dataset_dir outputs/yolov8/datasets --model_dir outputs/yolov8/runs \

@@ -14,26 +14,34 @@ from torch.utils.data import DataLoader, Dataset
 
 from model import AdeNet
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from strongaug import SAMPLES_PER_EPOCH, augment, heatmaps as make_heatmaps, worker_init  # noqa: E402
+
 
 class AirwayDataset(Dataset):
-    def __init__(self, case_dir, case_ids):
+    def __init__(self, case_dir, case_ids, augment=False):
         self.case_dir = case_dir
         self.case_ids = list(case_ids)
+        self.augment = augment
 
     def __len__(self):
-        return len(self.case_ids)
+        return SAMPLES_PER_EPOCH if self.augment else len(self.case_ids)
 
     def __getitem__(self, index):
-        case_id = self.case_ids[index]
+        case_id = self.case_ids[index % len(self.case_ids)]
         with np.load(self.case_dir / f"{case_id}.npz") as data:
             image = data["image"].copy()
             heatmaps = data["heatmaps"].copy()
             coordinates = data["coordinates"].copy()
-        return (
-            torch.from_numpy(image).float().unsqueeze(0),
-            torch.from_numpy(heatmaps).float(),
-            torch.from_numpy(coordinates).float(),
-        )
+        image = torch.from_numpy(image).float().unsqueeze(0)
+        heatmaps = torch.from_numpy(heatmaps).float()
+        coordinates = torch.from_numpy(coordinates).float()
+        if self.augment:
+            image, coordinates = augment(image, coordinates)
+            heatmaps = make_heatmaps(coordinates)
+        return image, heatmaps, coordinates
 
 
 def set_seed(seed):
@@ -149,12 +157,17 @@ def train_fold(fold_id, args, device):
 
     loaders = {
         split: DataLoader(
-            AirwayDataset(args.data_dir / "cases", folds[fold_id][split]),
+            AirwayDataset(
+                args.data_dir / "cases",
+                folds[fold_id][split],
+                augment=(split == "train"),
+            ),
             batch_size=args.batch_size,
             shuffle=(split == "train"),
             num_workers=args.workers,
             pin_memory=(device.type == "cuda"),
             persistent_workers=(args.workers > 0),
+            worker_init_fn=worker_init,
         )
         for split in ("train", "val")
     }
@@ -177,8 +190,21 @@ def train_fold(fold_id, args, device):
     best_argmax_epoch = 0
     epochs_without_improvement = 0
     history = []
+    first_epoch = 1
+    last = fold_dir / "last.pth"
+    if last.exists():
+        state = torch.load(last, map_location=device, weights_only=False)
+        model.load_state_dict(state["model_state_dict"])
+        optimizer.load_state_dict(state["optimizer_state_dict"])
+        scheduler.load_state_dict(state["scheduler"])
+        scaler.load_state_dict(state["scaler"])
+        best_soft, best_argmax, best_soft_epoch, best_argmax_epoch, epochs_without_improvement = state["best"]
+        history = state["history"]
+        first_epoch = state["epoch"] + 1
+        torch.manual_seed(args.seed + first_epoch)
+        print(f"Resuming fold {fold_id} at epoch {first_epoch}", flush=True)
 
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(first_epoch, args.epochs + 1):
         start = time.time()
         train_metrics = run_epoch(
             model, loaders["train"], optimizer, device, scaler, True
@@ -205,7 +231,8 @@ def train_fold(fold_id, args, device):
             f"Fold {fold_id} | Epoch {epoch:03d}/{args.epochs} | "
             f"Train loss {train_metrics['loss']:.5f} | "
             f"Val loss {val_metrics['loss']:.5f} | "
-            f"Val MRE {val_metrics['soft_combined']:.3f} px"
+            f"Val MRE {val_metrics['soft_combined']:.3f} px",
+            flush=True,
         )
 
         checkpoint = {
@@ -218,8 +245,6 @@ def train_fold(fold_id, args, device):
             "landmark_order": ["Ar", "H", "PNS"],
             "seed": args.seed,
         }
-        torch.save(checkpoint, fold_dir / "last.pth")
-
         soft_improved = val_metrics["soft_combined"] < best_soft
         argmax_improved = val_metrics["argmax_combined"] < best_argmax
 
@@ -237,6 +262,12 @@ def train_fold(fold_id, args, device):
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
+
+        state = dict(checkpoint, scheduler=scheduler.state_dict(), scaler=scaler.state_dict(),
+                     best=(best_soft, best_argmax, best_soft_epoch, best_argmax_epoch, epochs_without_improvement),
+                     history=history)
+        torch.save(state, fold_dir / "last.tmp")
+        (fold_dir / "last.tmp").replace(fold_dir / "last.pth")
 
         if epochs_without_improvement >= args.patience:
             print(f"Early stopping at epoch {epoch}.")
@@ -263,9 +294,9 @@ def main():
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--all-folds", action="store_true")
     parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--patience", type=int, default=20)
+    parser.add_argument("--patience", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=42)

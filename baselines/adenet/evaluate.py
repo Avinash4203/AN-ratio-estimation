@@ -12,6 +12,7 @@ from model import AdeNet
 
 LANDMARKS = ("Ar", "H", "PNS")
 METRICS = ("MRE_Ar", "MRE_H", "MRE_PNS", "combined_MRE", "AN_MSE", "AN_MAPE")
+FLIPS = ((), (-1,), (-2,), (-2, -1))  # mirroring, as nnU-Net does
 CASE_FIELDS = (
     "case_id",
     "fold",
@@ -81,9 +82,14 @@ def load_case(case_dir, case_id):
 def predict_coordinates(model, image, device):
     x = torch.from_numpy(image).float()[None, None].to(device)
     with torch.no_grad():
-        logits = model(x).float()
-        probabilities = torch.softmax(logits.flatten(2), dim=-1).reshape_as(logits)
-    maps = probabilities[0].cpu().numpy().astype(np.float32)
+        total = 0
+        for dims in FLIPS:
+            logits = model(torch.flip(x, dims) if dims else x).float()
+            probabilities = torch.softmax(logits.flatten(2), dim=-1).reshape_as(logits)
+            total = total + (
+                torch.flip(probabilities, dims) if dims else probabilities
+            )
+    maps = (total / len(FLIPS))[0].cpu().numpy().astype(np.float64)
     return {name: soft_centroid(maps[i]) for i, name in enumerate(LANDMARKS)}
 
 
