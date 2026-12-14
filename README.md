@@ -89,28 +89,6 @@ bash scripts/run_pdm_cv.sh
 
 Each fold trains for 100 epochs and saves `checkpoint_best_mre.pth`.
 
-## U-Net comparison
-
-A U-Net with six encoder stages (64 to 2048 channels) trained on the annotation
-bounding boxes as per-landmark masks with binary cross-entropy and Dice loss,
-using AdamW (learning rate 1e-4, weight decay 0.01), cosine scheduling, batch
-size 16 and 120 epochs. The checkpoint with the lowest AN-MAPE on the validation
-fold is kept. Landmarks are the centroid of the largest region above 0.5, or the
-most probable pixel if there is none. `--augmentation` enables flips, rotations,
-translations and blur; `--no-augmentation` disables them.
-
-The script reads the original images and uses the same folds as the nnU-Net
-models, written by the dataset preparation above:
-
-```bash
-pip install -r baselines/unet/requirements.txt
-python baselines/unet/train.py --augmentation \
-    --images /path/to/study/images --annotations /path/to/annotations.json \
-    --output_dir outputs/unet/models
-python baselines/unet/evaluate.py \
-    --images /path/to/study/images --annotations /path/to/annotations.json \
-    --model_dir outputs/unet/models --output_dir outputs/unet/evaluation
-```
 
 
 
