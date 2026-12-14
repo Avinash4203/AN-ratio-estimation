@@ -1,4 +1,4 @@
-  # Anatomically Constrained Estimation of AN Ratio from Lateral Cephalograms
+  # Improving Estimation of Adenoidal–Nasopharyngeal Ratio from Lateral Cephalograms using Anatomical Constraints
 
 Code accompanying the MIDL 2027 submission of the same title (under review).
 
@@ -190,7 +190,7 @@ The manuscript is under review; publication details are not yet available.
 
 ```bibtex
 @unpublished{anratio_midl2027,
-  title  = {Anatomically Constrained Estimation of AN Ratio from Lateral Cephalograms},
+  title  = {Improving Estimation of Adenoidal–Nasopharyngeal Ratio from Lateral Cephalograms using Anatomical Constraints},
   author = {Anonymized Authors},
   note   = {Under review at MIDL 2027},
   year   = {2027}
